@@ -1,14 +1,28 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomBytes, randomUUID, scryptSync, timingSafeEqual } = require('node:crypto');
 
 const html = fs.readFileSync(
   path.join(__dirname, 'app', 'index.html'),
   'utf8'
 );
 
-// Учебное хранилище: только зарегистрированные email.
-const registeredEmails = new Set();
+//хранилище пользователей
+const users = new Map();
+const sessions = new Map();
+const sessionLifetimeMs = 15 * 60 * 1000;
+const fallbackSalt = randomBytes(16);
+
+const apiMethods = new Map([
+  ['/api/register', 'POST'],
+  ['/api/login', 'POST'],
+  ['/api/me', 'GET']
+]);
+
+function publicUser(user) { //определяет, какие данные можно вернуть в ответе клиенту
+  return { id: user.id, email: user.email };
+}
 
 const emailPattern =
   /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
@@ -46,8 +60,28 @@ const server = http.createServer(async (req, res) => {
   }
 
 
-  if (req.method !== 'POST' || req.url !== '/api/register') {
+  const allowedMethod = apiMethods.get(req.url);
+  if (!allowedMethod) {
     return send(404, { error: 'Страница не найдена' });
+  }
+  if (req.method !== allowedMethod) {
+    res.setHeader('Allow', allowedMethod);
+    return send(405, { error: 'Метод не поддерживается' });
+  }
+
+  if (req.url === '/api/me') {
+    const authorization = req.headers.authorization || '';
+    const token = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(authorization)?.[1];
+    const session = sessions.get(token);
+
+    if (!session || session.expiresAt <= Date.now()) {
+      sessions.delete(token);
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      return send(401, { error: 'Требуется действительный токен' });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    return send(200, { user: publicUser(session.user) });
   }
 
   try {
@@ -76,6 +110,24 @@ const server = http.createServer(async (req, res) => {
     const password = typeof data.password === 'string'
       ? data.password
       : '';
+
+    if (req.url === '/api/login') {
+      if (!email || !password) {
+        return send(400, { error: 'Введите email и пароль' });
+      }
+
+      const user = users.get(email);
+      const hash = scryptSync(password, user?.salt ?? fallbackSalt, 32);
+
+      if (!user || !timingSafeEqual(hash, user.hash)) {
+        return send(401, { error: 'Неверный email или пароль' });
+      }
+
+      const token = randomBytes(32).toString('base64url');
+      sessions.set(token, { user, expiresAt: Date.now() + sessionLifetimeMs });
+      res.setHeader('Cache-Control', 'no-store');
+      return send(200, { token, tokenType: 'Bearer', user: publicUser(user) });
+    }  
 
     if (!email) {
       return send(400, { error: 'Введите email' });
@@ -114,15 +166,26 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    if (registeredEmails.has(email)) {
+    if (users.has(email)) {
       return send(409, {
         error: 'Пользователь с таким email уже существует'
       });
     }
 
-    registeredEmails.add(email);
+    const salt = randomBytes(16);
+    const user = {
+      id: randomUUID(),
+      email,
+      salt,
+      hash: scryptSync(password, salt, 32)
+    };
 
-    return send(201, { message: 'Регистрация успешно завершена' });
+    users.set(email, user);
+    return send(201, {
+      message: 'Регистрация успешно завершена',
+      user: publicUser(user)
+    });
+    
   } catch {
     return send(500, { error: 'Внутренняя ошибка сервера' });
   }
